@@ -2,4 +2,4 @@ User-agent: *
 Allow: /
 Disallow: /api/
 
-Sitemap: https://minilytics.app/sitemap.xml
+Sitemap: https://analytics.yololab.cc/sitemap.xml

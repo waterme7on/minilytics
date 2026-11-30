@@ -7,7 +7,7 @@
     <meta name="robots" content="index, follow, max-image-preview:large" />
     <meta name="author" content="Surendra Pandar" />
     <meta name="description" content="See which tweet, post or AI chat made you money. Minilytics follows every visitor from first click to payment. Open source, privacy-friendly, unlimited sites." />
-    <link rel="canonical" href="https://minilytics.app/" />
+    <link rel="canonical" href="https://analytics.yololab.cc/" />
     <meta name="theme-color" content="#ffffff" />
 
     <link rel="icon" href="/favicon.ico" sizes="48x48" />
@@ -20,10 +20,10 @@
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="Minilytics" />
     <meta property="og:locale" content="en_US" />
-    <meta property="og:url" content="https://minilytics.app/" />
+    <meta property="og:url" content="https://analytics.yololab.cc/" />
     <meta property="og:title" content="Minilytics: Revenue-First Web Analytics for Indie Makers" />
     <meta property="og:description" content="See which tweet, post or AI chat made you money. Minilytics follows every visitor from first click to payment." />
-    <meta property="og:image" content="https://minilytics.app/og-image.png" />
+    <meta property="og:image" content="https://analytics.yololab.cc/og-image.png" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
     <meta property="og:image:alt" content="Minilytics dashboard showing visitors and revenue by traffic source" />
@@ -33,7 +33,7 @@
     <meta name="twitter:creator" content="@surendra_pandar" />
     <meta name="twitter:title" content="Minilytics: Revenue-First Web Analytics for Indie Makers" />
     <meta name="twitter:description" content="See which tweet, post or AI chat made you money. Minilytics follows every visitor from first click to payment." />
-    <meta name="twitter:image" content="https://minilytics.app/og-image.png" />
+    <meta name="twitter:image" content="https://analytics.yololab.cc/og-image.png" />
     <meta name="twitter:image:alt" content="Minilytics dashboard showing visitors and revenue by traffic source" />
 
     <script type="application/ld+json">
@@ -41,11 +41,11 @@
         "@context": "https://schema.org",
         "@type": "SoftwareApplication",
         "name": "Minilytics",
-        "url": "https://minilytics.app/",
+        "url": "https://analytics.yololab.cc/",
         "description": "Revenue-first web analytics for indie makers. See which tweet, post or AI chat made you money.",
         "applicationCategory": "BusinessApplication",
         "operatingSystem": "Web",
-        "image": "https://minilytics.app/og-image.png",
+        "image": "https://analytics.yololab.cc/og-image.png",
         "author": { "@type": "Person", "name": "Surendra Pandar", "url": "https://x.com/surendra_pandar" },
         "sameAs": ["https://github.com/surendrapandar/minilytics", "https://x.com/surendra_pandar"]
       }
@@ -54,14 +54,14 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
     <script>
-      // minilytics.app tracks itself with Minilytics. Only on that domain, so self-hosted dashboards load nothing extra.
-      if (/(^|\.)minilytics\.app$/.test(location.hostname)) {
+      // The hosted landing page tracks itself. Self-hosted dashboards load nothing extra.
+      if (location.hostname === 'analytics.yololab.cc') {
         // Queue calls (identify, goal) made before the script has loaded; the tracker replays them.
         window.minilytics = window.minilytics || function () { (window.minilytics.q = window.minilytics.q || []).push(arguments); };
         var ml = document.createElement('script');
         ml.defer = true;
         ml.setAttribute('data-website-id', '2r2m2d29014o6243');
-        ml.src = 'https://minilytics.app/js/script.js';
+        ml.src = '/js/script.js';
         document.head.appendChild(ml);
       }
     </script>

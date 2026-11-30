@@ -1,4 +1,4 @@
-// Minilytics tracker (only present on minilytics.app; always call with optional chaining).
+// Minilytics tracker (only present on the hosted landing page; always call with optional chaining).
 interface Window {
   minilytics?: ((cmd: 'goal' | 'identify' | 'pageview', a?: any, b?: any) => void) & {
     q?: unknown[];
