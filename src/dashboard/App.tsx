@@ -25,7 +25,7 @@ function usePath() {
   return path;
 }
 
-const SITE = 'https://minilytics.app';
+const SITE = 'https://analytics.yololab.cc';
 const HOME_TITLE = 'Minilytics: Revenue-First Web Analytics for Indie Makers';
 const HOME_DESCRIPTION =
   'See which tweet, post or AI chat made you money. Minilytics follows every visitor from first click to payment. Open source, privacy-friendly, unlimited sites.';
@@ -51,8 +51,8 @@ const meta = (name: string) => () => Object.assign(document.createElement('meta'
 function usePageMeta(path: string) {
   useEffect(() => {
     const legal = LEGAL.exec(path)?.[1] as keyof typeof LEGAL_META | undefined;
-    // Self-hosted copies are private dashboards: only minilytics.app itself should be in search results.
-    const indexable = /(^|\.)minilytics\.app$/.test(window.location.hostname) && (path === '/' || !!legal);
+    // Self-hosted copies are private dashboards: only the hosted site should be in search results.
+    const indexable = window.location.hostname === 'analytics.yololab.cc' && (path === '/' || !!legal);
     document.title = legal ? LEGAL_META[legal].title : path === '/' ? HOME_TITLE : 'Minilytics';
     setTag('meta[name="description"]', meta('description'), 'content', legal ? LEGAL_META[legal].description : HOME_DESCRIPTION);
     setTag('meta[name="robots"]', meta('robots'), 'content', indexable ? 'index, follow, max-image-preview:large' : 'noindex');
