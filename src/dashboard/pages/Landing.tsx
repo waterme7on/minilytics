@@ -108,8 +108,16 @@ function Shot({ src, alt, size, eager = false, className = '' }: { src: string; 
   );
 }
 
-const Check = () => <span className="text-emerald-600">✓</span>;
-const Cross = () => <span className="text-stone-300">✕</span>;
+const Check = () => (
+  <svg aria-hidden viewBox="0 0 16 16" className="mt-1 h-4 w-4 flex-none text-emerald-600" fill="none" stroke="currentColor" strokeWidth="1.8">
+    <path d="m3 8.5 3 3 7-7" strokeLinecap="round" strokeLinejoin="round" />
+  </svg>
+);
+const Cross = () => (
+  <svg aria-hidden viewBox="0 0 16 16" className="mt-1 h-4 w-4 flex-none text-stone-300" fill="none" stroke="currentColor" strokeWidth="1.8">
+    <path d="m4 4 8 8M12 4l-8 8" strokeLinecap="round" />
+  </svg>
+);
 
 export function Landing() {
   const plan = usePlan();
@@ -127,17 +135,31 @@ export function Landing() {
   const cta = plan ? `Get started for ${priceLabel(plan)}` : 'Get started';
   const monthly = plan?.monthly?.price;
 
+  useEffect(() => {
+    const pricing = document.getElementById('pricing');
+    if (!pricing || !('IntersectionObserver' in window)) return;
+    let recorded = false;
+    const observer = new IntersectionObserver(([entry]) => {
+      if (recorded || !entry?.isIntersecting) return;
+      recorded = true;
+      window.minilytics?.('goal', 'pricing_view', { location: 'landing' });
+      observer.disconnect();
+    }, { threshold: 0.2 });
+    observer.observe(pricing);
+    return () => observer.disconnect();
+  }, []);
+
   return (
     <div className="min-h-screen overflow-x-hidden">
       {spots && spots.left > 0 && (
         <a href="#pricing" className="block bg-ink px-4 py-2 text-center text-sm text-white" data-ml-goal="pricing_cta" data-ml-goal-location="top-bar">
           {lastSold ? (
             <>
-              🔥 First {soldCount} sold out at <s>{lastSold.price}</s>. Now <b>{priceText}</b> · <b>{spots.left}</b> of {spots.total} spots left
+              Launch price: first {soldCount} sold out at <s>{lastSold.price}</s>. Now <b>{priceText}</b> · <b>{spots.left}</b> of {spots.total} spots left
             </>
           ) : (
             <>
-              🎉 {lifetime ? 'Lifetime deal' : 'Founding offer'}: <b>{priceText}</b>, unlimited everything · <b>{spots.left}</b> of {spots.total} spots left
+              {lifetime ? 'Lifetime deal' : 'Founding offer'}: <b>{priceText}</b>, unlimited everything · <b>{spots.left}</b> of {spots.total} spots left
             </>
           )}
           {next ? `, then ${next}` : ''} →
@@ -175,9 +197,9 @@ export function Landing() {
           <a href="#how" className="btn h-12 px-6 text-base">See how it works</a>
         </div>
         <div className="mt-5 flex flex-wrap justify-center gap-x-5 gap-y-1 text-sm text-stone-500">
-          <span>✓ 2-minute setup</span>
-          <span>✓ 14-day money-back</span>
-          <span>✓ Open source (MIT)</span>
+          <span className="inline-flex items-center gap-1.5"><Check />2-minute setup</span>
+          <span className="inline-flex items-center gap-1.5"><Check />14-day money-back</span>
+          <span className="inline-flex items-center gap-1.5"><Check />Open source (MIT)</span>
         </div>
       </section>
 
@@ -200,13 +222,12 @@ export function Landing() {
       <Section eyebrow="The problem" title={<>Your analytics tells you <i>how many</i>. Not <i>who paid</i>.</>}>
         <div className="grid gap-4 md:grid-cols-3">
           {[
-            ['📊', '200 reports, zero answers', 'Google Analytics can tell you about bounce rates in Belgium. It can’t tell you which post sold your product.'],
-            ['🫥', 'Visitors aren’t customers', '5,000 visitors from Reddit feels great, until you realise none of them paid. Traffic is a vanity metric without revenue next to it.'],
-            ['🕳️', 'Platforms hide the post', 'X, Medium and LinkedIn strip the link, so every tweet shows up as just “t.co”. You never learn which one worked.'],
-          ].map(([icon, title, text]) => (
+            ['200 reports, zero answers', 'Google Analytics can tell you about bounce rates in Belgium. It can’t tell you which post sold your product.'],
+            ['Visitors aren’t customers', '5,000 visitors from Reddit feels great, until you realise none of them paid. Traffic is a vanity metric without revenue next to it.'],
+            ['Platforms hide the post', 'X, Medium and LinkedIn strip the link, so every tweet shows up as just “t.co”. You never learn which one worked.'],
+          ].map(([title, text]) => (
             <div key={title} className="card p-6">
-              <div className="text-3xl">{icon}</div>
-              <h3 className="mt-3 text-lg font-semibold">{title}</h3>
+              <h3 className="text-lg font-semibold">{title}</h3>
               <p className="mt-2 text-stone-600">{text}</p>
             </div>
           ))}
@@ -390,7 +411,7 @@ export function Landing() {
           )}
         </div>
         <div className="mt-6 flex items-center justify-center gap-2 text-sm text-stone-600">
-          <span className="text-lg">🛡️</span> 14-day money-back guarantee. No questions asked.
+          14-day money-back guarantee. No questions asked.
         </div>
       </Section>
 
