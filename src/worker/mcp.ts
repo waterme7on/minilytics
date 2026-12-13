@@ -472,7 +472,7 @@ export async function handleRpc(env: Env, user: User, msg: RpcRequest, limitKey:
   }
 }
 
-export function unauthorized(c: Context<AppEnv>, message = 'Connect with OAuth or send "Authorization: Bearer <token>" (Connect AI or Settings → Agent tokens).') {
+export function unauthorized(c: Context<AppEnv>, message = 'Connect with OAuth, send "Authorization: Bearer <token>", or put the token in the URL (?token=mlp_…).') {
   const o = new URL(c.req.url).origin;
   c.header('WWW-Authenticate', `Bearer resource_metadata="${o}/.well-known/oauth-protected-resource", scope="read"`);
   return c.json({ error: 'unauthorized', error_description: message }, 401);
@@ -484,9 +484,13 @@ export function unauthorized(c: Context<AppEnv>, message = 'Connect with OAuth o
  * tools an assistant can see and call.
  */
 async function mcpAuth(c: Context<AppEnv>): Promise<{ user: User; scopes: string[] | null; key: string } | null> {
-  const agent = await agentBearer(c);
+  // ChatGPT's "no authentication" connectors cannot send headers, so the URL may carry the token: /mcp?token=mlp_…
+  const header = /^Bearer\s+(\S+)$/i.exec(c.req.header('authorization') ?? '')?.[1];
+  const query = c.req.query('token')?.trim();
+  const token = header || (query ? query : undefined);
+  const agent = await agentBearer(c, token);
   if (agent) return { user: agent.user, scopes: agent.scopes, key: `agent:${agent.token.id}` };
-  const auth = await userForBearer(c);
+  const auth = await userForBearer(c, token);
   if (auth) return { user: auth.user, scopes: null, key: auth.token.grant_id };
   return null;
 }

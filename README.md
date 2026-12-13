@@ -315,6 +315,7 @@ https://YOUR-HOST/mcp
 
 - **Claude (web/desktop)**: Settings → Connectors → *Add custom connector* → paste the URL → *Connect* → *Allow access*.
 - **ChatGPT**: Settings → Apps & Connectors → Advanced → turn on *Developer mode* → *Create* → paste the URL, OAuth.
+- **ChatGPT, no authentication**: paste `https://YOUR-HOST/mcp?token=mlp_...` (a personal token from Connect AI) and choose *No authentication*. The URL is the credential: anyone who has it can read the account, so keep it private and revoke the token in Connect AI when you no longer need it.
 - **Claude Code**: `claude mcp add --transport http minilytics https://YOUR-HOST/mcp`, then `/mcp` → *Authenticate*.
 - **Cursor**: `{"mcpServers": {"minilytics": {"url": "https://YOUR-HOST/mcp"}}}` in `~/.cursor/mcp.json`.
 - **Anything else**: create a *personal token* under Connect AI and send `Authorization: Bearer mlp_...`.

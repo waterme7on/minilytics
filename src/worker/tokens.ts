@@ -44,14 +44,15 @@ export interface TokenRow {
 }
 
 /** The user behind a Bearer token that may read data (personal or access token), or null. */
-export async function userForBearer(c: Context<AppEnv>): Promise<{ user: User; token: TokenRow } | null> {
+export async function userForBearer(c: Context<AppEnv>, explicit?: string): Promise<{ user: User; token: TokenRow } | null> {
   const m = /^Bearer\s+(\S+)$/i.exec(c.req.header('authorization') ?? '');
-  if (!m || !/^ml[pa]_/.test(m[1])) return null;
+  const raw = explicit ?? m?.[1];
+  if (!raw || !/^ml[pa]_/.test(raw)) return null;
   const now = Date.now();
   const token = await c.env.DB.prepare(
     `SELECT * FROM api_tokens WHERE hash = ? AND kind IN ('personal', 'access') AND (expires_at IS NULL OR expires_at > ?)`,
   )
-    .bind(await sha256Hex(m[1]), now)
+    .bind(await sha256Hex(raw), now)
     .first<TokenRow>();
   if (!token) return null;
   const user = await userFromSubject(c.env, token.subject);
@@ -70,10 +71,11 @@ export async function userForBearer(c: Context<AppEnv>): Promise<{ user: User; t
  * token works for both the REST API and AI assistants. Scopes are returned so
  * callers can hide tools the token cannot use.
  */
-export async function agentBearer(c: Context<AppEnv>): Promise<{ user: User; token: AgentTokenRow; scopes: string[] } | null> {
+export async function agentBearer(c: Context<AppEnv>, explicit?: string): Promise<{ user: User; token: AgentTokenRow; scopes: string[] } | null> {
   const m = /^Bearer\s+(\S+)$/i.exec(c.req.header('authorization') ?? '');
-  if (!m) return null;
-  const token = await findAgentToken(c.env.DB, m[1]);
+  const raw = explicit ?? m?.[1];
+  if (!raw) return null;
+  const token = await findAgentToken(c.env.DB, raw);
   if (!token) return null;
   const subject = isHosted(c.env) ? `u:${token.owner_id}` : 'admin';
   const user = await userFromSubject(c.env, subject);
