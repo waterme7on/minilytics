@@ -22,9 +22,18 @@ interface PaymentInput {
   checkoutId?: string | null;
   productId?: string | null;
   renewal?: boolean;
+  /** Record only the ids in this request. Do not infer a visitor, and do not rematch later. */
+  strict?: boolean;
 }
 
-export type MatchedBy = 'metadata' | 'return_page' | 'customer' | 'email' | 'timing';
+export type MatchedBy = 'metadata' | 'return_page' | 'customer' | 'email' | 'timing' | 'strict';
+
+const ANALYTICS_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Opaque first-party analytics ids. Anything else is dropped rather than stored. */
+export function analyticsId(value: unknown): string | null {
+  return typeof value === 'string' && ANALYTICS_ID.test(value) ? value : null;
+}
 
 /** The visit that gets the credit: the visitor's last visit that came from somewhere (last non-direct touch). */
 export function creditedSessionSql() {
@@ -43,6 +52,16 @@ export function creditedSessionSql() {
  * is credited to the tweet.
  */
 async function attribute(db: D1Database, site: Site, p: PaymentInput) {
+  if (p.strict) {
+    const visitorId = analyticsId(p.visitorId);
+    const sessionCookie = analyticsId(p.sessionId);
+    let sessionId: string | null = null;
+    if (visitorId) {
+      const s = await db.prepare(creditedSessionSql()).bind(site.id, visitorId, p.ts + 60_000).first<{ id: string }>();
+      sessionId = s?.id ?? sessionCookie;
+    }
+    return { visitorId, sessionId, renewal: !!p.renewal, matchedBy: visitorId ? 'metadata' as const : 'strict' as const, reason: null };
+  }
   let visitorId = p.visitorId ?? null;
   let matchedBy: MatchedBy | null = visitorId ? 'metadata' : null;
   let renewal = !!p.renewal;
@@ -221,7 +240,7 @@ export async function refundMoney(db: D1Database, site: Site, original: Original
 export async function rematchPayments(db: D1Database, site: Site) {
   await convertForeignPayments(db, site);
   const rows = await db
-    .prepare("SELECT * FROM payments WHERE site_id = ? AND kind = 'payment' AND visitor_id IS NULL ORDER BY ts LIMIT 500")
+    .prepare("SELECT * FROM payments WHERE site_id = ? AND kind = 'payment' AND visitor_id IS NULL AND COALESCE(matched_by, '') != 'strict' ORDER BY ts LIMIT 500")
     .bind(site.id)
     .all<{ id: string; ts: number; amount: number; currency: string; customer_id: string | null; email: string | null; name: string | null; provider: string; subscription_id: string | null }>();
   let matched = 0;
@@ -572,6 +591,9 @@ async function siteFromApiKey(c: Context<AppEnv>): Promise<Site | null> {
  * Generic payments API, for any provider without a built-in integration.
  * POST /api/v1/payments  Authorization: Bearer <site api key>
  * { "transaction_id": "...", "amount": 29.99, "currency": "USD", "visitor_id": "<ml_vid cookie>", "email": "..." }
+ *
+ * `attribution: "strict"` stores only a valid visitor/session id from this body. A missing or invalid id
+ * still records the payment, unlinked, and rematch will not attach it to someone else later.
  */
 export async function handlePaymentApi(c: Context<AppEnv>) {
   const site = await siteFromApiKey(c);
@@ -580,6 +602,7 @@ export async function handlePaymentApi(c: Context<AppEnv>) {
   if (!b || !str(b.transaction_id) || typeof b.amount !== 'number') {
     return c.json({ error: 'transaction_id (string) and amount (number, e.g. 29.99) are required' }, 400);
   }
+  const strict = b.attribution === 'strict';
   const currency = (str(b.currency) ?? site.currency).toUpperCase();
   const minor = Math.round((b.amount as number) * 10 ** currencyDecimals(currency));
   const refunded = b.refunded === true;
@@ -590,12 +613,13 @@ export async function handlePaymentApi(c: Context<AppEnv>) {
     amount: refunded ? -Math.abs(minor) : minor,
     kind: refunded ? 'refund' : 'payment',
     currency,
-    visitorId: str(b.visitor_id),
-    sessionId: str(b.session_id),
+    visitorId: strict ? analyticsId(b.visitor_id) : str(b.visitor_id),
+    sessionId: strict ? analyticsId(b.session_id) : str(b.session_id),
     customerId: str(b.customer_id),
     email: str(b.email)?.toLowerCase() ?? null,
     name: str(b.name),
     renewal: b.renewal === true,
+    strict,
   });
   return c.json({ ok: true, attributed: !!res.sessionId, visitor_id: res.visitorId });
 }
