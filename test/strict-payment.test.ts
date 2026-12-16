@@ -78,4 +78,51 @@ describe('strict payment attribution', () => {
     const rows = sqlite.prepare("SELECT id, amount, ts, visitor_id, matched_by FROM payments WHERE id LIKE '%shopify:shop:123'").all() as Array<{ id: string; amount: number; ts: number; visitor_id: string | null; matched_by: string }>;
     expect(rows).toEqual([{ id: 'site-1:shopify:shop:123', amount: 4900, ts: paidAt, visitor_id: null, matched_by: 'strict' }]);
   });
+
+  it('accepts only a session owned by the supplied visitor', async () => {
+    const sqlite = openDb();
+    const db = asD1(sqlite);
+    const paidAt = Date.parse('2026-12-14T22:05:00Z');
+    const buyer = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const other = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const owned = '11111111-1111-4111-8111-111111111111';
+    const foreign = '22222222-2222-4222-8222-222222222222';
+    const missing = '33333333-3333-4333-8333-333333333333';
+    sqlite.prepare('INSERT INTO sites (id, name, domain, currency, api_key, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(site.id, site.name, site.domain, site.currency, site.api_key, 0);
+    sqlite.prepare('INSERT INTO visitors (site_id, id, first_seen) VALUES (?, ?, ?)').run(site.id, buyer, paidAt);
+    sqlite.prepare('INSERT INTO visitors (site_id, id, first_seen) VALUES (?, ?, ?)').run(site.id, other, paidAt);
+    sqlite.prepare(`INSERT INTO sessions (site_id, id, visitor_id, started_at, last_seen_at, source, channel) VALUES (?, ?, ?, ?, ?, 'x', 'Organic Social')`).run(site.id, owned, buyer, paidAt, paidAt);
+    sqlite.prepare(`INSERT INTO sessions (site_id, id, visitor_id, started_at, last_seen_at, source, channel) VALUES (?, ?, ?, ?, ?, 'x', 'Organic Social')`).run(site.id, foreign, other, paidAt, paidAt);
+
+    const good = await api(db, { transaction_id: 'owned', amount: 49, currency: 'USD', timestamp: '2026-12-14T22:05:00Z', attribution: 'strict', visitor_id: buyer, session_id: owned });
+    expect(await good.json()).toMatchObject({ ok: true, visitor_id: buyer });
+    const mismatch = await api(db, { transaction_id: 'mismatch', amount: 49, currency: 'USD', timestamp: '2026-12-14T22:05:00Z', attribution: 'strict', visitor_id: buyer, session_id: foreign });
+    expect(await mismatch.json()).toMatchObject({ ok: true, attributed: false, visitor_id: null });
+    const absent = await api(db, { transaction_id: 'missing-session', amount: 49, currency: 'USD', timestamp: '2026-12-14T22:05:00Z', attribution: 'strict', visitor_id: buyer, session_id: missing });
+    expect(await absent.json()).toMatchObject({ ok: true, attributed: false, visitor_id: null });
+
+    const rows = sqlite.prepare('SELECT id, visitor_id, session_id, matched_by FROM payments ORDER BY id').all();
+    expect(rows).toEqual([
+      { id: 'site-1:mismatch', visitor_id: null, session_id: null, matched_by: 'strict' },
+      { id: 'site-1:missing-session', visitor_id: null, session_id: null, matched_by: 'strict' },
+      { id: 'site-1:owned', visitor_id: buyer, session_id: owned, matched_by: 'metadata' },
+    ]);
+  });
+
+  it('does not let a later non-strict replay attach a strict unlinked payment', async () => {
+    const sqlite = openDb();
+    const db = asD1(sqlite);
+    const paidAt = Date.parse('2026-12-14T22:05:00Z');
+    const other = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    sqlite.prepare('INSERT INTO sites (id, name, domain, currency, api_key, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(site.id, site.name, site.domain, site.currency, site.api_key, 0);
+    sqlite.prepare('INSERT INTO visitors (site_id, id, first_seen) VALUES (?, ?, ?)').run(site.id, other, paidAt - 60_000);
+    sqlite.prepare(`INSERT INTO sessions (site_id, id, visitor_id, started_at, last_seen_at, source, channel) VALUES (?, ?, ?, ?, ?, 'x', 'Organic Social')`).run(site.id, 'sess-other', other, paidAt - 60_000, paidAt);
+    sqlite.prepare(`INSERT INTO events (site_id, session_id, visitor_id, ts, type, name, path) VALUES (?, ?, ?, ?, 'goal', 'begin_checkout', '/cart/')`).run(site.id, 'sess-other', other, paidAt - 30_000);
+
+    await api(db, { transaction_id: 'shopify:shop:9', amount: 49, currency: 'USD', timestamp: '2026-12-14T22:05:00Z', attribution: 'strict' });
+    const replay = await api(db, { transaction_id: 'shopify:shop:9', amount: 49, currency: 'USD', timestamp: '2026-12-14T22:05:00Z' });
+    expect(((await replay.json()) as { visitor_id: string | null }).visitor_id).toBeNull();
+    const row = sqlite.prepare('SELECT amount, visitor_id, session_id, matched_by FROM payments WHERE id = ?').get('site-1:shopify:shop:9');
+    expect(row).toEqual({ amount: 4900, visitor_id: null, session_id: null, matched_by: 'strict' });
+  });
 });

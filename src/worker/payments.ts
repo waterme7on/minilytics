@@ -55,12 +55,27 @@ async function attribute(db: D1Database, site: Site, p: PaymentInput) {
   if (p.strict) {
     const visitorId = analyticsId(p.visitorId);
     const sessionCookie = analyticsId(p.sessionId);
+    // A supplied session id is accepted only when this site already stored it
+    // for this visitor. Anything else is left unlinked: do not substitute
+    // another visit, and do not keep a session id that belongs to someone else.
     let sessionId: string | null = null;
-    if (visitorId) {
-      const s = await db.prepare(creditedSessionSql()).bind(site.id, visitorId, p.ts + 60_000).first<{ id: string }>();
-      sessionId = s?.id ?? sessionCookie;
+    if (visitorId && sessionCookie) {
+      const owned = await db
+        .prepare('SELECT id FROM sessions WHERE site_id = ? AND visitor_id = ? AND id = ?')
+        .bind(site.id, visitorId, sessionCookie)
+        .first<{ id: string }>();
+      sessionId = owned?.id ?? null;
     }
-    return { visitorId, sessionId, renewal: !!p.renewal, matchedBy: visitorId ? 'metadata' as const : 'strict' as const, reason: null };
+    if (sessionCookie && !sessionId) {
+      return { visitorId: null, sessionId: null, renewal: !!p.renewal, matchedBy: 'strict' as const, reason: null };
+    }
+    return {
+      visitorId,
+      sessionId,
+      renewal: !!p.renewal,
+      matchedBy: visitorId ? 'metadata' as const : 'strict' as const,
+      reason: null,
+    };
   }
   let visitorId = p.visitorId ?? null;
   let matchedBy: MatchedBy | null = visitorId ? 'metadata' : null;
@@ -163,21 +178,31 @@ async function matchByTiming(db: D1Database, site: Site, p: PaymentInput): Promi
 }
 
 export async function recordPayment(db: D1Database, site: Site, p: PaymentInput) {
+  if (!p.strict) {
+    const existing = await db
+      .prepare('SELECT visitor_id, session_id, matched_by FROM payments WHERE site_id = ? AND id = ?')
+      .bind(site.id, p.id)
+      .first<{ visitor_id: string | null; session_id: string | null; matched_by: string | null }>();
+    if (existing?.matched_by === 'strict') return { visitorId: existing.visitor_id, sessionId: existing.session_id };
+  }
   const { visitorId, sessionId, renewal, matchedBy } = await attribute(db, site, p);
   // Totals add up amounts, so every payment is stored in the site's currency (the original is kept alongside).
   const money = await toSiteMoney(db, site, p.amount, p.currency, p.ts);
   // Seen before (a retry, or Stripe's invoice.paid arriving before checkout.session.completed): fill in what
   // was missing, and let checkout metadata win over a weaker match.
   const better = `(payments.visitor_id IS NULL OR excluded.matched_by = 'metadata')`;
+  // A strict decision is final. A later non-strict delivery must not fill in
+  // a visitor or session that timing or another fallback guessed.
+  const keep = `payments.matched_by = 'strict'`;
   const stmts = [
     db
       .prepare(
         `INSERT INTO payments (id, site_id, provider, ts, amount, kind, currency, visitor_id, session_id, customer_id, email, name, renewal, matched_by, subscription_id, checkout_id, product_id, original_amount, original_currency)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (id) DO UPDATE SET
-           visitor_id = CASE WHEN ${better} THEN COALESCE(excluded.visitor_id, payments.visitor_id) ELSE payments.visitor_id END,
-           session_id = CASE WHEN ${better} THEN COALESCE(excluded.session_id, payments.session_id) ELSE payments.session_id END,
-           matched_by = CASE WHEN ${better} THEN COALESCE(excluded.matched_by, payments.matched_by) ELSE payments.matched_by END,
+           visitor_id = CASE WHEN ${keep} THEN payments.visitor_id WHEN ${better} THEN COALESCE(excluded.visitor_id, payments.visitor_id) ELSE payments.visitor_id END,
+           session_id = CASE WHEN ${keep} THEN payments.session_id WHEN ${better} THEN COALESCE(excluded.session_id, payments.session_id) ELSE payments.session_id END,
+           matched_by = CASE WHEN ${keep} THEN payments.matched_by WHEN ${better} THEN COALESCE(excluded.matched_by, payments.matched_by) ELSE payments.matched_by END,
            checkout_id = COALESCE(payments.checkout_id, excluded.checkout_id)
          WHERE payments.site_id = excluded.site_id`,
       )
