@@ -22,9 +22,18 @@ interface PaymentInput {
   checkoutId?: string | null;
   productId?: string | null;
   renewal?: boolean;
+  /** Record only the ids in this request. Do not infer a visitor, and do not rematch later. */
+  strict?: boolean;
 }
 
-export type MatchedBy = 'metadata' | 'return_page' | 'customer' | 'email' | 'timing';
+export type MatchedBy = 'metadata' | 'return_page' | 'customer' | 'email' | 'timing' | 'strict';
+
+const ANALYTICS_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Opaque first-party analytics ids. Anything else is dropped rather than stored. */
+export function analyticsId(value: unknown): string | null {
+  return typeof value === 'string' && ANALYTICS_ID.test(value) ? value : null;
+}
 
 /** The visit that gets the credit: the visitor's last visit that came from somewhere (last non-direct touch). */
 export function creditedSessionSql() {
@@ -43,6 +52,38 @@ export function creditedSessionSql() {
  * is credited to the tweet.
  */
 async function attribute(db: D1Database, site: Site, p: PaymentInput) {
+  if (p.strict) {
+    const visitorId = analyticsId(p.visitorId);
+    const rawSessionId = typeof p.sessionId === 'string' && p.sessionId ? p.sessionId : null;
+    if (!visitorId) {
+      return { visitorId: null, sessionId: null, renewal: !!p.renewal, matchedBy: 'strict' as const, reason: null };
+    }
+    // A supplied session id is accepted only when this site already stored it
+    // for this visitor. Anything else is left unlinked: do not substitute
+    // another visit, and do not keep a session id that belongs to someone else.
+    let sessionId: string | null = null;
+    if (rawSessionId !== null) {
+      const sessionCookie = analyticsId(rawSessionId);
+      if (!sessionCookie) {
+        return { visitorId: null, sessionId: null, renewal: !!p.renewal, matchedBy: 'strict' as const, reason: null };
+      }
+      const owned = await db
+        .prepare('SELECT id FROM sessions WHERE site_id = ? AND visitor_id = ? AND id = ?')
+        .bind(site.id, visitorId, sessionCookie)
+        .first<{ id: string }>();
+      if (!owned) {
+        return { visitorId: null, sessionId: null, renewal: !!p.renewal, matchedBy: 'strict' as const, reason: null };
+      }
+      sessionId = owned.id;
+    }
+    return {
+      visitorId,
+      sessionId,
+      renewal: !!p.renewal,
+      matchedBy: 'metadata' as const,
+      reason: null,
+    };
+  }
   let visitorId = p.visitorId ?? null;
   let matchedBy: MatchedBy | null = visitorId ? 'metadata' : null;
   let renewal = !!p.renewal;
@@ -144,21 +185,30 @@ async function matchByTiming(db: D1Database, site: Site, p: PaymentInput): Promi
 }
 
 export async function recordPayment(db: D1Database, site: Site, p: PaymentInput) {
+  const existing = await db
+    .prepare('SELECT visitor_id, session_id, strict FROM payments WHERE site_id = ? AND id = ?')
+    .bind(site.id, p.id)
+    .first<{ visitor_id: string | null; session_id: string | null; strict: number | null }>();
+  if (existing?.strict === 1) return { visitorId: existing.visitor_id, sessionId: existing.session_id };
   const { visitorId, sessionId, renewal, matchedBy } = await attribute(db, site, p);
   // Totals add up amounts, so every payment is stored in the site's currency (the original is kept alongside).
   const money = await toSiteMoney(db, site, p.amount, p.currency, p.ts);
   // Seen before (a retry, or Stripe's invoice.paid arriving before checkout.session.completed): fill in what
   // was missing, and let checkout metadata win over a weaker match.
   const better = `(payments.visitor_id IS NULL OR excluded.matched_by = 'metadata')`;
+  // A strict decision is final. A later delivery must not replace a linked
+  // visitor/session or turn an unlinked strict payment into a guessed match.
+  const keep = `payments.strict = 1`;
   const stmts = [
     db
       .prepare(
-        `INSERT INTO payments (id, site_id, provider, ts, amount, kind, currency, visitor_id, session_id, customer_id, email, name, renewal, matched_by, subscription_id, checkout_id, product_id, original_amount, original_currency)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO payments (id, site_id, provider, ts, amount, kind, currency, visitor_id, session_id, customer_id, email, name, renewal, matched_by, subscription_id, checkout_id, product_id, original_amount, original_currency, strict)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (id) DO UPDATE SET
-           visitor_id = CASE WHEN ${better} THEN COALESCE(excluded.visitor_id, payments.visitor_id) ELSE payments.visitor_id END,
-           session_id = CASE WHEN ${better} THEN COALESCE(excluded.session_id, payments.session_id) ELSE payments.session_id END,
-           matched_by = CASE WHEN ${better} THEN COALESCE(excluded.matched_by, payments.matched_by) ELSE payments.matched_by END,
+           visitor_id = CASE WHEN ${keep} THEN payments.visitor_id WHEN ${better} THEN COALESCE(excluded.visitor_id, payments.visitor_id) ELSE payments.visitor_id END,
+           session_id = CASE WHEN ${keep} THEN payments.session_id WHEN ${better} THEN COALESCE(excluded.session_id, payments.session_id) ELSE payments.session_id END,
+           matched_by = CASE WHEN ${keep} THEN payments.matched_by WHEN ${better} THEN COALESCE(excluded.matched_by, payments.matched_by) ELSE payments.matched_by END,
+           strict = CASE WHEN payments.strict = 1 THEN 1 ELSE excluded.strict END,
            checkout_id = COALESCE(payments.checkout_id, excluded.checkout_id)
          WHERE payments.site_id = excluded.site_id`,
       )
@@ -182,6 +232,7 @@ export async function recordPayment(db: D1Database, site: Site, p: PaymentInput)
         p.productId ?? null,
         money.originalAmount,
         money.originalCurrency,
+        p.strict ? 1 : 0,
       ),
   ];
   // A payment tells us who an anonymous visitor really is.
@@ -221,7 +272,7 @@ export async function refundMoney(db: D1Database, site: Site, original: Original
 export async function rematchPayments(db: D1Database, site: Site) {
   await convertForeignPayments(db, site);
   const rows = await db
-    .prepare("SELECT * FROM payments WHERE site_id = ? AND kind = 'payment' AND visitor_id IS NULL ORDER BY ts LIMIT 500")
+    .prepare("SELECT * FROM payments WHERE site_id = ? AND kind = 'payment' AND visitor_id IS NULL AND COALESCE(strict, 0) != 1 AND COALESCE(matched_by, '') != 'strict' ORDER BY ts LIMIT 500")
     .bind(site.id)
     .all<{ id: string; ts: number; amount: number; currency: string; customer_id: string | null; email: string | null; name: string | null; provider: string; subscription_id: string | null }>();
   let matched = 0;
@@ -572,6 +623,9 @@ async function siteFromApiKey(c: Context<AppEnv>): Promise<Site | null> {
  * Generic payments API, for any provider without a built-in integration.
  * POST /api/v1/payments  Authorization: Bearer <site api key>
  * { "transaction_id": "...", "amount": 29.99, "currency": "USD", "visitor_id": "<ml_vid cookie>", "email": "..." }
+ *
+ * `attribution: "strict"` stores only a valid visitor/session id from this body. A missing or invalid id
+ * still records the payment, unlinked, and rematch will not attach it to someone else later.
  */
 export async function handlePaymentApi(c: Context<AppEnv>) {
   const site = await siteFromApiKey(c);
@@ -580,6 +634,7 @@ export async function handlePaymentApi(c: Context<AppEnv>) {
   if (!b || !str(b.transaction_id) || typeof b.amount !== 'number') {
     return c.json({ error: 'transaction_id (string) and amount (number, e.g. 29.99) are required' }, 400);
   }
+  const strict = b.attribution === 'strict';
   const currency = (str(b.currency) ?? site.currency).toUpperCase();
   const minor = Math.round((b.amount as number) * 10 ** currencyDecimals(currency));
   const refunded = b.refunded === true;
@@ -590,12 +645,13 @@ export async function handlePaymentApi(c: Context<AppEnv>) {
     amount: refunded ? -Math.abs(minor) : minor,
     kind: refunded ? 'refund' : 'payment',
     currency,
-    visitorId: str(b.visitor_id),
+    visitorId: strict ? analyticsId(b.visitor_id) : str(b.visitor_id),
     sessionId: str(b.session_id),
     customerId: str(b.customer_id),
     email: str(b.email)?.toLowerCase() ?? null,
     name: str(b.name),
     renewal: b.renewal === true,
+    strict,
   });
   return c.json({ ok: true, attributed: !!res.sessionId, visitor_id: res.visitorId });
 }
