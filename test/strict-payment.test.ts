@@ -100,12 +100,18 @@ describe('strict payment attribution', () => {
     expect(await mismatch.json()).toMatchObject({ ok: true, attributed: false, visitor_id: null });
     const absent = await api(db, { transaction_id: 'missing-session', amount: 49, currency: 'USD', timestamp: '2026-12-14T22:05:00Z', attribution: 'strict', visitor_id: buyer, session_id: missing });
     expect(await absent.json()).toMatchObject({ ok: true, attributed: false, visitor_id: null });
+    const malformed = await api(db, { transaction_id: 'malformed-session', amount: 49, currency: 'USD', timestamp: '2026-12-14T22:05:00Z', attribution: 'strict', visitor_id: buyer, session_id: 'not-a-uuid' });
+    expect(await malformed.json()).toMatchObject({ ok: true, attributed: false, visitor_id: null });
+    const visitorOnly = await api(db, { transaction_id: 'visitor-only', amount: 49, currency: 'USD', timestamp: '2026-12-14T22:05:00Z', attribution: 'strict', visitor_id: buyer });
+    expect(await visitorOnly.json()).toMatchObject({ ok: true, attributed: false, visitor_id: buyer });
 
     const rows = sqlite.prepare('SELECT id, visitor_id, session_id, matched_by FROM payments ORDER BY id').all();
     expect(rows).toEqual([
+      { id: 'site-1:malformed-session', visitor_id: null, session_id: null, matched_by: 'strict' },
       { id: 'site-1:mismatch', visitor_id: null, session_id: null, matched_by: 'strict' },
       { id: 'site-1:missing-session', visitor_id: null, session_id: null, matched_by: 'strict' },
       { id: 'site-1:owned', visitor_id: buyer, session_id: owned, matched_by: 'metadata' },
+      { id: 'site-1:visitor-only', visitor_id: buyer, session_id: null, matched_by: 'metadata' },
     ]);
   });
 
@@ -124,5 +130,25 @@ describe('strict payment attribution', () => {
     expect(((await replay.json()) as { visitor_id: string | null }).visitor_id).toBeNull();
     const row = sqlite.prepare('SELECT amount, visitor_id, session_id, matched_by FROM payments WHERE id = ?').get('site-1:shopify:shop:9');
     expect(row).toEqual({ amount: 4900, visitor_id: null, session_id: null, matched_by: 'strict' });
+  });
+
+  it('keeps a strict visitor/session decision when the transaction is replayed', async () => {
+    const sqlite = openDb();
+    const db = asD1(sqlite);
+    const paidAt = Date.parse('2026-12-14T22:05:00Z');
+    const buyer = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const other = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const owned = '11111111-1111-4111-8111-111111111111';
+    sqlite.prepare('INSERT INTO sites (id, name, domain, currency, api_key, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(site.id, site.name, site.domain, site.currency, site.api_key, 0);
+    sqlite.prepare('INSERT INTO visitors (site_id, id, first_seen) VALUES (?, ?, ?)').run(site.id, buyer, paidAt);
+    sqlite.prepare('INSERT INTO visitors (site_id, id, first_seen) VALUES (?, ?, ?)').run(site.id, other, paidAt);
+    sqlite.prepare(`INSERT INTO sessions (site_id, id, visitor_id, started_at, last_seen_at, source, channel) VALUES (?, ?, ?, ?, ?, 'x', 'Organic Social')`).run(site.id, owned, buyer, paidAt, paidAt);
+
+    await api(db, { transaction_id: 'strict-owned', amount: 49, currency: 'USD', timestamp: '2026-12-14T22:05:00Z', attribution: 'strict', visitor_id: buyer, session_id: owned });
+    await api(db, { transaction_id: 'strict-owned', amount: 49, currency: 'USD', timestamp: '2026-12-15T03:00:00Z', visitor_id: other });
+    await api(db, { transaction_id: 'strict-owned', amount: 49, currency: 'USD', timestamp: '2026-12-15T04:00:00Z', attribution: 'strict', visitor_id: other });
+
+    const row = sqlite.prepare('SELECT amount, ts, visitor_id, session_id, matched_by, strict FROM payments WHERE id = ?').get('site-1:strict-owned');
+    expect(row).toEqual({ amount: 4900, ts: paidAt, visitor_id: buyer, session_id: owned, matched_by: 'metadata', strict: 1 });
   });
 });

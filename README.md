@@ -265,6 +265,12 @@ curl -X POST https://YOUR-HOST/api/v1/payments -H "Authorization: Bearer ml_..."
   -d '{"transaction_id":"txn_1","amount":29.99,"currency":"USD","visitor_id":"<ml_vid cookie>","email":"jane@acme.com"}'
 ```
 
+For server-to-server paid-order integrations, add `"attribution":"strict"` to record that payment without inference.
+Strict mode accepts only UUID-shaped visitor/session ids, and a supplied session id must already belong to that visitor
+and site. A missing, malformed, foreign, or nonexistent session records the payment unlinked; it never falls back to
+another visitor, timing, or later rematch. A strict unlinked payment stays unlinked, and a replay cannot replace an
+already-linked strict visitor or session. The strict flag is persisted by migration `0014_payment_strict`.
+
 ### Agent tokens (read-only analytics API)
 
 Create tokens in **Site settings → Agent tokens**. The secret is shown once; only a SHA-256 hash is stored, and tokens can be revoked at any time. Expiry choices are 7, 30, 90 or 365 days. A token covers every site its owner can see and grants only the scopes selected at creation:
