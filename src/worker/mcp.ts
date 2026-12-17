@@ -52,6 +52,22 @@ export const DIMENSIONS = [
 const readOnly = (title: string) => ({ title, readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
 
 export const TOOLS = [
+  ...(['get_daily_report', 'get_daily_visitor_journeys', 'get_daily_seo_report'] as const).map(name => ({
+    name,
+    title: name.replace(/_/g, ' '),
+    description: name === 'get_daily_report'
+      ? 'Daily growth metrics for accessible sites: yesterday and two seven-day windows, optional breakdowns, payments and funnels. Follow next_site_offset; use section=details after core.'
+      : name === 'get_daily_visitor_journeys'
+      ? 'Anonymous yesterday visitor paths, ordered events, return visits and payments. Follow each site next_visitor_offset, then next_site_offset. No identity or event properties.'
+      : 'Daily Search Console query and page snapshots, previous breakdowns and latest complete seven-day window. Follow next_site_offset.',
+    inputSchema: { type: 'object', additionalProperties: false, properties: {
+      site: SITE, date: DATE, site_offset: {type:'integer', minimum:0}, site_limit: limit(1, 2),
+      ...(name === 'get_daily_report' ? { section: {type:'string', enum:['core','details','extra'], default:'core'} } : {}),
+      ...(name === 'get_daily_visitor_journeys' ? { visitor_offset: {type:'integer',minimum:0}, visitor_limit: limit(20, 30) } : {}),
+    }},
+    annotations: readOnly(name),
+  })),
+
   {
     name: 'list_sites',
     title: 'List websites',
@@ -172,7 +188,7 @@ export const TOOLS = [
 ] as const;
 
 /** Agent tokens carry scopes; OAuth and Connect AI personal tokens are full read. */
-const TOOL_SCOPES: Record<string, string> = { get_search_console: 'gsc:read' };
+const TOOL_SCOPES: Record<string, string> = { get_search_console: 'gsc:read', get_daily_seo_report: 'gsc:read' };
 const toolScope = (name: string) => TOOL_SCOPES[name] ?? 'analytics:read';
 const toolsFor = (scopes: string[] | null) =>
   scopes === null ? TOOLS : TOOLS.filter((tool) => scopes.includes(toolScope(tool.name)));
@@ -261,7 +277,110 @@ function describeRange(site: Site, r: { from: number; to: number; granularity: s
   return { from: new Date(r.from).toISOString(), to: new Date(r.to).toISOString(), timezone: site.timezone, granularity: r.granularity };
 }
 
+
+const DAILY_TOOLS = new Set(['get_daily_report', 'get_daily_visitor_journeys', 'get_daily_seo_report']);
+const shiftDay = (day: string, days: number) => new Date(Date.parse(day + 'T00:00:00Z') + days * 86400000).toISOString().slice(0,10);
+export function dailyDates(timezone: string, date?: string, now = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-CA', {timeZone: timezone, year:'numeric', month:'2-digit', day:'2-digit'}).formatToParts(now);
+  const part = (type: string) => parts.find(p => p.type === type)?.value;
+  const today = [part('year'), part('month'), part('day')].join('-');
+  const D = date ?? shiftDay(today,-1);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(D) || !Number.isFinite(Date.parse(D)) || shiftDay(D,0) !== D || D >= today) throw new ToolError('date must be a completed local calendar day');
+  return {D, W:{from:shiftDay(D,-6),to:D}, P:{from:shiftDay(D,-13),to:shiftDay(D,-7)}};
+}
+const offset = (v: unknown) => Math.max(0, Math.min(1000000, Math.floor(Number(v)||0)));
+type DailyResult = { status: 'ok'; data: any; attempts: number } | {status:'error'; error:string; attempts:number};
+async function attempt(fn: () => Promise<unknown>): Promise<DailyResult> {
+  for(let i=1;i<=2;i++) {
+    try {return {status:'ok', data:await fn(), attempts:i};}
+    catch(e) {const error=String((e as Error).message ?? e);
+      if(i===2 || /scope|permission|unauthor|forbidden|not found|not connected/i.test(error)) return {status:'error',error,attempts:i};
+    }
+  }
+  return {status:'error',error:'unknown',attempts:2};
+}
+const cleanPath = (v: unknown) => typeof v === 'string' ? v.split(/[?#]/)[0].replace(/[^/]*@[^/]*/g,'[redacted]').replace(/[0-9a-f]{8}-[0-9a-f-]{27,}/ig,'[id]').slice(0,300) : v;
+const pick = (row: Record<string,unknown>, keys: string[]) => Object.fromEntries(keys.filter(k=>row[k]!==undefined).map(k=>[k, /path|page/.test(k)?cleanPath(row[k]):row[k]]));
+async function dailyJourneys(env: Env, site: Site, D: string, a: Args) {
+  const {range} = ctxFor(env.DB,site,{period:'custom',from:D,to:D});
+  const from=range.from,to=range.to, start=offset(a.visitor_offset), size=int(a.visitor_limit,20,30);
+  const [count, ids] = await env.DB.batch([
+    env.DB.prepare('SELECT COUNT(DISTINCT visitor_id) AS n FROM sessions WHERE site_id=? AND started_at>=? AND started_at<?').bind(site.id,from,to),
+    env.DB.prepare('SELECT visitor_id FROM sessions WHERE site_id=? AND started_at>=? AND started_at<? GROUP BY visitor_id ORDER BY visitor_id LIMIT ? OFFSET ?').bind(site.id,from,to,size,start)
+  ]);
+  const total=Number(count.results[0]?.n ?? 0);
+  const visitors=ids.results.map(r=>String(r.visitor_id));
+  if(!visitors.length) return {total,offset:start,returned:0,next_visitor_offset:null,journeys:[]};
+  const marks=visitors.map(()=>'?').join(',');
+  const [sessions,events,payments,history] = await env.DB.batch([
+    env.DB.prepare(`SELECT * FROM (SELECT visitor_id,id,started_at,last_seen_at,duration,source,channel,device,entry_page,exit_page,pageviews,goals, ROW_NUMBER() OVER(PARTITION BY visitor_id ORDER BY started_at,id) AS rn FROM sessions WHERE site_id=? AND started_at>=? AND started_at<? AND visitor_id IN (${marks})) WHERE rn<=101 ORDER BY started_at,id`).bind(site.id,from,to,...visitors),
+    env.DB.prepare(`SELECT * FROM (SELECT e.visitor_id,e.session_id,e.ts,e.type,e.name,e.path,ROW_NUMBER() OVER(PARTITION BY e.visitor_id ORDER BY e.ts,e.id) AS rn FROM events e JOIN sessions s ON s.site_id=e.site_id AND s.id=e.session_id WHERE e.site_id=? AND e.ts>=? AND e.ts<? AND s.started_at>=? AND s.started_at<? AND e.visitor_id IN (${marks})) WHERE rn<=201 ORDER BY ts,rn`).bind(site.id,from,to,from,to,...visitors),
+    env.DB.prepare(`SELECT * FROM (SELECT visitor_id,session_id,ts,amount,currency,kind,renewal,ROW_NUMBER() OVER(PARTITION BY visitor_id ORDER BY ts,id) AS rn FROM payments WHERE site_id=? AND ts>=? AND ts<? AND visitor_id IN (${marks})) WHERE rn<=101 ORDER BY ts,rn`).bind(site.id,from,to,...visitors),
+    env.DB.prepare(`SELECT visitor_id, COUNT(*) AS visits FROM sessions WHERE site_id=? AND started_at<? AND visitor_id IN (${marks}) GROUP BY visitor_id`).bind(site.id,from,...visitors)
+  ]);
+  const d=currencyDecimals(site.currency);
+  const journeys=visitors.map((id,index)=>{
+    const ss=sessions.results.filter(r=>r.visitor_id===id), ee=events.results.filter(r=>r.visitor_id===id), pp=payments.results.filter(r=>r.visitor_id===id);
+    const keys=new Map(ss.slice(0,100).map((s,i)=>[s.id,'S'+(i+1)]));
+    return {visitor:'V'+(start+index+1), prior_visits:Number(history.results.find(r=>r.visitor_id===id)?.visits??0),
+      sessions_truncated:ss.length>100,events_truncated:ee.length>200,payments_truncated:pp.length>100,
+      sessions:humanize(ss.slice(0,100).map(s=>({...pick(s,['started_at','last_seen_at','duration','source','channel','device','entry_page','exit_page','pageviews','goals']),session:keys.get(s.id)})),d),
+      events:humanize(ee.slice(0,200).map(e=>({...pick(e,['ts','type','name','path']),session:keys.get(e.session_id)??null})),d),
+      payments:humanize(pp.slice(0,100).map(p=>({...pick(p,['ts','amount','currency','kind','renewal']),session:keys.get(p.session_id)??null})),d)};
+  });
+  return {total,offset:start,returned:journeys.length,next_visitor_offset:start+journeys.length<total?start+journeys.length:null,journeys};
+}
+async function dailyTool(env: Env,user: User,name: string,a: Args) {
+  const access=siteAccessSql(env,user);
+  const sites = a.site ? [await findSite(env,user,a.site)] : (await env.DB.prepare(`SELECT s.* FROM sites s WHERE ${access.sql} ORDER BY s.id`).bind(...access.params).all<Site>()).results;
+  const start=offset(a.site_offset), size=int(a.site_limit,1,2);
+  if(a.visitor_offset && !a.site) throw new ToolError('visitor_offset requires site');
+  const results=[];
+  for(const site of sites.slice(start,start+size)){
+    const windows=dailyDates(site.timezone,str(a.date)), {D,W,P}=windows;
+    const base={site:site.id,period:'custom'};
+    const run=(tool:string, args:Args)=>attempt(()=>callTool(env,user,tool,{...base,...args}));
+    let evidence: Record<string,unknown> = {};
+    if(name==='get_daily_visitor_journeys') evidence={journeys:await attempt(()=>dailyJourneys(env,site,D,a))};
+    else if(name==='get_daily_seo_report'){
+      for(const dimension of ['query','page']){
+        const query=(from:string,to:string)=>run('get_search_console',{dimension,view:'all',from,to});
+        let current=await query(W.from,W.to);
+        if(current.status==='ok' && current.data.available && current.data.connected){
+          const end=[D,current.data.to,current.data.incompleteFrom?shiftDay(current.data.incompleteFrom,-1):D].filter(Boolean).sort()[0] as string;
+          if(end!==W.to || current.data.from!==W.from) current=await query(shiftDay(end,-6),end);
+        }
+        const previous=current.status==='ok' && current.data.available && current.data.connected && !current.data.incompleteFrom && current.data.from && current.data.to
+          ? await query(shiftDay(current.data.from,-7),shiftDay(current.data.from,-1)) : null;
+        evidence[dimension]={current,previous};
+      }
+    } else if(a.section==='details' || a.section==='extra'){
+      const dims=a.section==='details'?['source','entry_page','exit_page','goal','device']:['channel','referrer','campaign','keyword','page','exit_link','country','browser','os'];
+      for(const dimension of dims){
+        evidence[dimension]={D:await run('get_breakdown',{dimension,from:D,to:D}),W:await run('get_breakdown',{dimension,...W})};
+      }
+      if(a.section==='details'){
+        const customer=await run('list_customers',{...W,limit:100});
+        if(customer.status==='ok') customer.data.customers=customer.data.customers.map((r:Record<string,unknown>)=>pick(r,['ts','amount','currency','renewal','matched_by','source','channel','device','entry_page','visits']));
+        evidence.customers=customer;
+        const list=await run('list_funnels',{});
+        evidence.funnels=list;
+        if(list.status==='ok'){
+          const fs=[];
+          for(const f of list.data.funnels.slice(0,10)) fs.push({id:f.id,result:await run('get_funnel',{...W,funnel_id:f.id})});
+          evidence.funnel_results={results:fs,total:list.data.funnels.length,truncated:list.data.funnels.length>fs.length};
+        }
+      }
+    } else {
+      evidence={D:await run('get_overview',{from:D,to:D,granularity:'hour'}),W:await run('get_overview',{...W,granularity:'day'})};
+    }
+    results.push({site:{id:site.id,domain:site.domain,timezone:site.timezone,currency:site.currency},windows,evidence});
+  }
+  return {version:1,site_count:sites.length,site_offset:start,next_site_offset:start+results.length<sites.length?start+results.length:null,sites:results};
+}
+
 export async function callTool(env: Env, user: User, name: string, a: Args): Promise<unknown> {
+  if (DAILY_TOOLS.has(name)) return dailyTool(env,user,name,a);
   if (name === 'list_sites') {
     const access = siteAccessSql(env, user);
     const sites = (await env.DB.prepare(`SELECT s.* FROM sites s WHERE ${access.sql} ORDER BY s.created_at`).bind(...access.params).all<Site>()).results;
