@@ -304,7 +304,7 @@ const pick = (row: Record<string,unknown>, keys: string[]) => Object.fromEntries
 async function dailyJourneys(env: Env, site: Site, D: string, a: Args) {
   const {range} = ctxFor(env.DB,site,{period:'custom',from:D,to:D});
   const from=range.from,to=range.to, start=offset(a.visitor_offset), size=int(a.visitor_limit,20,30);
-  const [count, ids] = await env.DB.batch([
+  const [count, ids] = await env.DB.batch<Record<string, unknown>>([
     env.DB.prepare('SELECT COUNT(DISTINCT visitor_id) AS n FROM sessions WHERE site_id=? AND started_at>=? AND started_at<?').bind(site.id,from,to),
     env.DB.prepare('SELECT visitor_id FROM sessions WHERE site_id=? AND started_at>=? AND started_at<? GROUP BY visitor_id ORDER BY visitor_id LIMIT ? OFFSET ?').bind(site.id,from,to,size,start)
   ]);
@@ -312,7 +312,7 @@ async function dailyJourneys(env: Env, site: Site, D: string, a: Args) {
   const visitors=ids.results.map(r=>String(r.visitor_id));
   if(!visitors.length) return {total,offset:start,returned:0,next_visitor_offset:null,journeys:[]};
   const marks=visitors.map(()=>'?').join(',');
-  const [sessions,events,payments,history] = await env.DB.batch([
+  const [sessions,events,payments,history] = await env.DB.batch<Record<string, unknown>>([
     env.DB.prepare(`SELECT * FROM (SELECT visitor_id,id,started_at,last_seen_at,duration,source,channel,device,entry_page,exit_page,pageviews,goals, ROW_NUMBER() OVER(PARTITION BY visitor_id ORDER BY started_at,id) AS rn FROM sessions WHERE site_id=? AND started_at>=? AND started_at<? AND visitor_id IN (${marks})) WHERE rn<=101 ORDER BY started_at,id`).bind(site.id,from,to,...visitors),
     env.DB.prepare(`SELECT * FROM (SELECT e.visitor_id,e.session_id,e.ts,e.type,e.name,e.path,ROW_NUMBER() OVER(PARTITION BY e.visitor_id ORDER BY e.ts,e.id) AS rn FROM events e JOIN sessions s ON s.site_id=e.site_id AND s.id=e.session_id WHERE e.site_id=? AND e.ts>=? AND e.ts<? AND s.started_at>=? AND s.started_at<? AND e.visitor_id IN (${marks})) WHERE rn<=201 ORDER BY ts,rn`).bind(site.id,from,to,from,to,...visitors),
     env.DB.prepare(`SELECT * FROM (SELECT visitor_id,session_id,ts,amount,currency,kind,renewal,ROW_NUMBER() OVER(PARTITION BY visitor_id ORDER BY ts,id) AS rn FROM payments WHERE site_id=? AND ts>=? AND ts<? AND visitor_id IN (${marks})) WHERE rn<=101 ORDER BY ts,rn`).bind(site.id,from,to,...visitors),
