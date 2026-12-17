@@ -61,7 +61,7 @@ export const TOOLS = [
       ? 'Anonymous yesterday visitor paths, ordered events, return visits and payments. Follow each site next_visitor_offset, then next_site_offset. No identity or event properties.'
       : 'Daily Search Console query and page snapshots, previous breakdowns and latest complete seven-day window. Follow next_site_offset.',
     inputSchema: { type: 'object', additionalProperties: false, properties: {
-      site: SITE, date: DATE, site_offset: {type:'integer', minimum:0}, site_limit: limit(2, 10),
+      site: SITE, date: DATE, site_offset: {type:'integer', minimum:0}, site_limit: {type:'integer',minimum:1,maximum:3,description:'Max sites per page; capped by section to protect Worker query budgets.'},
       ...(name === 'get_daily_report' ? { section: {type:'string', enum:['core','details','extra'], default:'core'} } : {}),
       ...(name === 'get_daily_visitor_journeys' ? { visitor_offset: {type:'integer',minimum:0}, visitor_limit: limit(20, 30) } : {}),
     }},
@@ -333,7 +333,9 @@ async function dailyJourneys(env: Env, site: Site, D: string, a: Args) {
 async function dailyTool(env: Env,user: User,name: string,a: Args) {
   const access=siteAccessSql(env,user);
   const sites = a.site ? [await findSite(env,user,a.site)] : (await env.DB.prepare(`SELECT s.* FROM sites s WHERE ${access.sql} ORDER BY s.id`).bind(...access.params).all<Site>()).results;
-  const start=offset(a.site_offset), size=int(a.site_limit,2,name==='get_daily_report' && (!a.section || a.section==='core') ? 10 : 2);
+  // Bound D1 queries and external GSC requests per Worker invocation.
+  const maxSites = name==='get_daily_seo_report' || a.section==='details' ? 1 : a.section==='extra' ? 2 : 3;
+  const start=offset(a.site_offset), size=int(a.site_limit,maxSites,maxSites);
   if(a.visitor_offset && !a.site) throw new ToolError('visitor_offset requires site');
   const results=[];
   for(const site of sites.slice(start,start+size)){
@@ -342,9 +344,8 @@ async function dailyTool(env: Env,user: User,name: string,a: Args) {
       results.push({site:{id:site.id,domain:site.domain,timezone:site.timezone,currency:site.currency},error:String((e as Error).message)});
       continue;
     }
-    const {D,W}=windows;
-    const base={site:site.id,period:'custom'};
-    const run=(tool:string, args:Args)=>attempt(()=>callTool(env,user,tool,{...base,...args}));
+    const {D,W,P}=windows;
+    const run=(tool:string, args:Args)=>attempt(()=>callSiteTool(env,user,site,tool,{period:'custom',...args}));
     let evidence: Record<string,unknown> = {};
     if(name==='get_daily_visitor_journeys') evidence={journeys:await attempt(()=>dailyJourneys(env,site,D,a))};
     else if(name==='get_daily_seo_report'){
@@ -384,7 +385,14 @@ async function dailyTool(env: Env,user: User,name: string,a: Args) {
         }
       }
     } else {
-      evidence={D:await run('get_overview',{from:D,to:D,granularity:'hour'}),W:await run('get_overview',{...W,granularity:'day'})};
+      const daily=await run('get_overview',{from:D,to:D,granularity:'hour'});
+      const weekly=await run('get_overview',{...W,granularity:'day'});
+      // Overview compares elapsed milliseconds; explicit local-day comparison is required across DST.
+      const wr=ctxFor(env.DB,site,{period:'custom',...W}).range;
+      const pr=ctxFor(env.DB,site,{period:'custom',...P}).range;
+      const exactPrevious=pr.to===wr.from && pr.from===wr.from-(wr.to-wr.from);
+      evidence={D:daily,W:weekly,previous_source:exactPrevious?'W.previous':'explicit_P'};
+      if(!exactPrevious || (weekly.status==='ok' && !weekly.data.previous)) evidence.P=await run('get_overview',{...P,granularity:'day'});
     }
     results.push({site:{id:site.id,domain:site.domain,timezone:site.timezone,currency:site.currency},windows,evidence});
   }
@@ -417,6 +425,11 @@ export async function callTool(env: Env, user: User, name: string, a: Args): Pro
   }
 
   const site = await findSite(env, user, a.site);
+  return callSiteTool(env,user,site,name,a);
+}
+
+// Only callers that have already checked site access may invoke this helper.
+async function callSiteTool(env: Env, user: User, site: Site, name: string, a: Args): Promise<unknown> {
   const d = currencyDecimals(site.currency);
   const base = { site: { id: site.id, domain: site.domain }, currency: site.currency };
 
