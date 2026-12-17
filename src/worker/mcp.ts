@@ -61,7 +61,7 @@ export const TOOLS = [
       ? 'Anonymous yesterday visitor paths, ordered events, return visits and payments. Follow each site next_visitor_offset, then next_site_offset. No identity or event properties.'
       : 'Daily Search Console query and page snapshots, previous breakdowns and latest complete seven-day window. Follow next_site_offset.',
     inputSchema: { type: 'object', additionalProperties: false, properties: {
-      site: SITE, date: DATE, site_offset: {type:'integer', minimum:0}, site_limit: limit(1, 2),
+      site: SITE, date: DATE, site_offset: {type:'integer', minimum:0}, site_limit: limit(2, 10),
       ...(name === 'get_daily_report' ? { section: {type:'string', enum:['core','details','extra'], default:'core'} } : {}),
       ...(name === 'get_daily_visitor_journeys' ? { visitor_offset: {type:'integer',minimum:0}, visitor_limit: limit(20, 30) } : {}),
     }},
@@ -328,16 +328,21 @@ async function dailyJourneys(env: Env, site: Site, D: string, a: Args) {
       events:humanize(ee.slice(0,200).map(e=>({...pick(e,['ts','type','name','path']),session:keys.get(e.session_id)??null})),d),
       payments:humanize(pp.slice(0,100).map(p=>({...pick(p,['ts','amount','currency','kind','renewal']),session:keys.get(p.session_id)??null})),d)};
   });
-  return {total,offset:start,returned:journeys.length,next_visitor_offset:start+journeys.length<total?start+journeys.length:null,journeys};
+  return {total,offset:start,returned:journeys.length,complete_page:journeys.every(j=>!j.sessions_truncated&&!j.events_truncated&&!j.payments_truncated),next_visitor_offset:start+journeys.length<total?start+journeys.length:null,journeys};
 }
 async function dailyTool(env: Env,user: User,name: string,a: Args) {
   const access=siteAccessSql(env,user);
   const sites = a.site ? [await findSite(env,user,a.site)] : (await env.DB.prepare(`SELECT s.* FROM sites s WHERE ${access.sql} ORDER BY s.id`).bind(...access.params).all<Site>()).results;
-  const start=offset(a.site_offset), size=int(a.site_limit,1,2);
+  const start=offset(a.site_offset), size=int(a.site_limit,2,name==='get_daily_report' && (!a.section || a.section==='core') ? 10 : 2);
   if(a.visitor_offset && !a.site) throw new ToolError('visitor_offset requires site');
   const results=[];
   for(const site of sites.slice(start,start+size)){
-    const windows=dailyDates(site.timezone,str(a.date)), {D,W,P}=windows;
+    let windows: ReturnType<typeof dailyDates>;
+    try { windows=dailyDates(site.timezone,str(a.date)); } catch(e) {
+      results.push({site:{id:site.id,domain:site.domain,timezone:site.timezone,currency:site.currency},error:String((e as Error).message)});
+      continue;
+    }
+    const {D,W}=windows;
     const base={site:site.id,period:'custom'};
     const run=(tool:string, args:Args)=>attempt(()=>callTool(env,user,tool,{...base,...args}));
     let evidence: Record<string,unknown> = {};
@@ -345,23 +350,30 @@ async function dailyTool(env: Env,user: User,name: string,a: Args) {
     else if(name==='get_daily_seo_report'){
       for(const dimension of ['query','page']){
         const query=(from:string,to:string)=>run('get_search_console',{dimension,view:'all',from,to});
-        let current=await query(W.from,W.to);
+        const gscEnd=dailyDates('America/Los_Angeles').D;
+        const requestedEnd=D<gscEnd?D:gscEnd;
+        const requestedStart=shiftDay(requestedEnd,-6);
+        let current=await query(requestedStart,requestedEnd);
         if(current.status==='ok' && current.data.available && current.data.connected){
-          const end=[D,current.data.to,current.data.incompleteFrom?shiftDay(current.data.incompleteFrom,-1):D].filter(Boolean).sort()[0] as string;
-          if(end!==W.to || current.data.from!==W.from) current=await query(shiftDay(end,-6),end);
+          const end=[requestedEnd,current.data.to,current.data.incompleteFrom?shiftDay(current.data.incompleteFrom,-1):requestedEnd].filter(Boolean).sort()[0] as string;
+          if(end!==requestedEnd || current.data.from!==requestedStart) current=await query(shiftDay(end,-6),end);
         }
         const previous=current.status==='ok' && current.data.available && current.data.connected && !current.data.incompleteFrom && current.data.from && current.data.to
           ? await query(shiftDay(current.data.from,-7),shiftDay(current.data.from,-1)) : null;
-        evidence[dimension]={current,previous};
+        for(const result of [current,previous]) if(result?.status==='ok' && Array.isArray(result.data.rows)) result.data.rows_truncated=Boolean(result.data.truncatedRows || result.data.rows.length>=250);
+        evidence[dimension]={current,previous,complete_window:current.status==='ok' && current.data.connected===true && current.data.available===true && !current.data.incompleteFrom && current.data.from===shiftDay(current.data.to,-6)};
       }
     } else if(a.section==='details' || a.section==='extra'){
       const dims=a.section==='details'?['source','entry_page','exit_page','goal','device']:['channel','referrer','campaign','keyword','page','exit_link','country','browser','os'];
       for(const dimension of dims){
-        evidence[dimension]={D:await run('get_breakdown',{dimension,from:D,to:D}),W:await run('get_breakdown',{dimension,...W})};
+        const daily=await run('get_breakdown',{dimension,from:D,to:D,limit:100});
+        const weekly=await run('get_breakdown',{dimension,...W,limit:100});
+        for(const result of [daily,weekly]) if(result.status==='ok') result.data.rows_may_be_truncated=result.data.rows.length>=100;
+        evidence[dimension]={D:daily,W:weekly};
       }
       if(a.section==='details'){
         const customer=await run('list_customers',{...W,limit:100});
-        if(customer.status==='ok') customer.data.customers=customer.data.customers.map((r:Record<string,unknown>)=>pick(r,['ts','amount','currency','renewal','matched_by','source','channel','device','entry_page','visits']));
+        if(customer.status==='ok') {customer.data.truncated=customer.data.total_in_period==='200+' || Number(customer.data.total_in_period)>customer.data.customers.length; customer.data.customers=customer.data.customers.map((r:Record<string,unknown>)=>pick(r,['ts','amount','currency','renewal','matched_by','source','channel','device','entry_page','visits']));}
         evidence.customers=customer;
         const list=await run('list_funnels',{});
         evidence.funnels=list;
