@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import type { User } from '../src/worker/auth';
 import type { Env } from '../src/worker/env';
 import { pkceChallenge } from '../src/worker/lib/crypto';
-import { DIMENSIONS, handleRpc, humanize, rateLimited, TOOLS } from '../src/worker/mcp';
+import { dailyDates, DIMENSIONS, handleRpc, humanize, rateLimited, TOOLS } from '../src/worker/mcp';
 import { allowedRedirect } from '../src/worker/oauth';
 
 const env = {} as Env;
@@ -91,5 +91,25 @@ describe('rate limit', () => {
     expect(rateLimited('k', now)).toBe(true);
     expect(rateLimited('other', now)).toBe(false);
     expect(rateLimited('k', now + 5 * 60_000 + 1)).toBe(false);
+  });
+});
+
+describe('daily reports', () => {
+  it('uses the site local completed calendar day and equal seven-day windows', () => {
+    expect(dailyDates('Asia/Shanghai', undefined, new Date('2026-12-16T16:30:00Z'))).toEqual({
+      D:'2026-12-16', W:{from:'2026-12-10',to:'2026-12-16'}, P:{from:'2026-12-03',to:'2026-12-09'}
+    });
+    expect(dailyDates('America/Los_Angeles', undefined, new Date('2026-12-16T16:30:00Z')).D).toBe('2026-12-15');
+    expect(() => dailyDates('UTC','2026-02-30',new Date('2026-12-17T00:00:00Z'))).toThrow();
+    expect(() => dailyDates('UTC','2026-12-17',new Date('2026-12-17T00:00:00Z'))).toThrow();
+  });
+  it('exposes analytics tools without granting access to daily GSC', async () => {
+    const listed:any = await handleRpc(env,user,{jsonrpc:'2.0',id:1,method:'tools/list'},'daily-scope',['analytics:read']);
+    const names=listed.result.tools.map((t:any)=>t.name);
+    expect(names).toContain('get_daily_report');
+    expect(names).toContain('get_daily_visitor_journeys');
+    expect(names).not.toContain('get_daily_seo_report');
+    const denied:any=await handleRpc(env,user,{jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'get_daily_seo_report',arguments:{}}},'daily-scope',['analytics:read']);
+    expect(denied.result.isError).toBe(true);
   });
 });
