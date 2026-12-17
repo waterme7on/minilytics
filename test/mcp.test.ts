@@ -1,9 +1,11 @@
 import { createHash } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import type { User } from '../src/worker/auth';
 import type { Env } from '../src/worker/env';
 import { pkceChallenge } from '../src/worker/lib/crypto';
-import { DIMENSIONS, handleRpc, humanize, rateLimited, TOOLS } from '../src/worker/mcp';
+import { callTool, dailyDates, DIMENSIONS, handleRpc, humanize, rateLimited, TOOLS } from '../src/worker/mcp';
 import { allowedRedirect } from '../src/worker/oauth';
 
 const env = {} as Env;
@@ -91,5 +93,68 @@ describe('rate limit', () => {
     expect(rateLimited('k', now)).toBe(true);
     expect(rateLimited('other', now)).toBe(false);
     expect(rateLimited('k', now + 5 * 60_000 + 1)).toBe(false);
+  });
+});
+
+describe('daily reports', () => {
+  it('uses the site local completed calendar day and equal seven-day windows', () => {
+    expect(dailyDates('Asia/Shanghai', undefined, new Date('2026-12-16T16:30:00Z'))).toEqual({
+      D:'2026-12-16', W:{from:'2026-12-10',to:'2026-12-16'}, P:{from:'2026-12-03',to:'2026-12-09'}
+    });
+    expect(dailyDates('America/Los_Angeles', undefined, new Date('2026-12-16T16:30:00Z')).D).toBe('2026-12-15');
+    expect(() => dailyDates('UTC','2026-02-30',new Date('2026-12-17T00:00:00Z'))).toThrow();
+    expect(() => dailyDates('UTC','2026-12-17',new Date('2026-12-17T00:00:00Z'))).toThrow();
+  });
+  it('exposes analytics tools without granting access to daily GSC', async () => {
+    const listed:any = await handleRpc(env,user,{jsonrpc:'2.0',id:1,method:'tools/list'},'daily-scope',['analytics:read']);
+    const names=listed.result.tools.map((t:any)=>t.name);
+    expect(names).toContain('get_daily_report');
+    expect(names).toContain('get_daily_visitor_journeys');
+    expect(names).not.toContain('get_daily_seo_report');
+    const denied:any=await handleRpc(env,user,{jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'get_daily_seo_report',arguments:{}}},'daily-scope',['analytics:read']);
+    expect(denied.result.isError).toBe(true);
+  });
+});
+
+describe('daily visitor journey SQL', () => {
+  it('paginates anonymous visitors, filters yesterday events and retains return history', async () => {
+    const sqlite=new DatabaseSync(':memory:');
+    try {
+      sqlite.exec(readFileSync(new URL('../migrations/0001_init.sql',import.meta.url),'utf8'));
+      const day='2026-12-16';
+      const ts=Date.parse(day+'T12:00:00Z');
+      sqlite.prepare("INSERT INTO sites (id,name,domain,timezone,currency,api_key,created_at) VALUES ('s','Test','example.test','UTC','USD','secret',0)").run();
+      const insertVisitor=sqlite.prepare('INSERT INTO visitors (site_id,id,first_seen,name,email) VALUES (?,?,?,?,?)');
+      insertVisitor.run('s','a',ts-86400000,'Alice','alice@example.test');
+      insertVisitor.run('s','b',ts,'Bob','bob@example.test');
+      const insertSession=sqlite.prepare("INSERT INTO sessions (site_id,id,visitor_id,started_at,last_seen_at,source,channel,entry_page,exit_page,duration,pageviews) VALUES ('s',?,?,?,?,'Google','Organic Search','/home','/cart',60000,2)");
+      insertSession.run('old','a',ts-86400000,ts-86400000+60000);
+      insertSession.run('today-a','a',ts,ts+60000);
+      insertSession.run('today-b','b',ts+1,ts+60001);
+      const insertEvent=sqlite.prepare("INSERT INTO events (site_id,session_id,visitor_id,ts,type,name,path,props) VALUES ('s',?,?,?,?,?,?,?)");
+      insertEvent.run('old','a',ts-86400000,'pageview',null,'/old',null);
+      insertEvent.run('today-a','a',ts,'pageview',null,'/home?email=alice@example.test',null);
+      insertEvent.run('today-a','a',ts+1000,'goal','cart','/cart','{"email":"alice@example.test"}');
+      insertEvent.run('today-a','a',ts+86400000,'goal','tomorrow','/cart',null);
+      insertEvent.run('today-b','b',ts+1,'pageview',null,'/home',null);
+      const insertPayment=sqlite.prepare("INSERT INTO payments (id,site_id,provider,ts,amount,currency,visitor_id,session_id,email) VALUES ('pay','s','api',?,499,'USD','a','today-a','alice@example.test')");
+      insertPayment.run(ts+2000);
+      const db={
+        prepare(sql:string) {
+          const stmt=(args:unknown[])=>({first:async()=>sqlite.prepare(sql).get(...args as never[])??null,all:async()=>({results:sqlite.prepare(sql).all(...args as never[])})});
+          return {...stmt([]),bind:(...args:unknown[])=>stmt(args)};
+        },
+        batch:(stmts:Array<{all:()=>Promise<unknown>}>)=>Promise.all(stmts.map(s=>s.all()))
+      };
+      const reportEnv={DB:db} as unknown as Env;
+      const first:any=await callTool(reportEnv,user,'get_daily_visitor_journeys',{site:'s',date:day,visitor_limit:1});
+      const page=first.sites[0].evidence.journeys.data;
+      expect(page.total).toBe(2);
+      expect(page.next_visitor_offset).toBe(1);
+      expect(page.journeys[0]).toMatchObject({visitor:'V1',prior_visits:1,events:[{path:'/home',session:'S1'},{name:'cart',session:'S1'}],payments:[{amount:4.99,session:'S1'}]});
+      expect(JSON.stringify(first)).not.toMatch(/alice|Alice|today-a|tomorrow|\/old/);
+      const second:any=await callTool(reportEnv,user,'get_daily_visitor_journeys',{site:'s',date:day,visitor_limit:1,visitor_offset:1});
+      expect(second.sites[0].evidence.journeys.data).toMatchObject({total:2,next_visitor_offset:null,journeys:[{visitor:'V2',prior_visits:0}]});
+    } finally { sqlite.close(); }
   });
 });
